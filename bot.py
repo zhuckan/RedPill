@@ -19,7 +19,7 @@ from aiogram.types import (
 from langchain_core.messages import HumanMessage
 
 from config import settings
-from core.ai_agent import analysis_llm, generate_ai_prediction
+from core.ai_agent import analysis_llm, generate_ai_prediction, _extract_text
 from core.formatters import (
     build_ai_details_message,
     build_ai_main_message,
@@ -308,16 +308,17 @@ async def handle_feedback(message: Message, point_id: int, text: str) -> None:
 
     try:
         resp = analysis_llm.invoke([HumanMessage(content=extract_prompt)])
-        raw = resp.content if isinstance(resp.content, str) else str(resp.content)
-        raw = raw.strip()
+        raw = _extract_text(resp.content)
 
-        # Чистим возможные markdown-обертки ```json ... ```
+        # 1. Сначала чистим возможные markdown-обертки ```json ... ```
         if "```json" in raw:
             raw = raw.split("```json")[1].split("```")[0]
         elif "```" in raw:
             raw = raw.split("```")[1].split("```")[0]
 
+        # 2. Теперь ищем JSON в чистом тексте
         m = re.search(r"\{.*\}", raw, re.DOTALL)
+
         if m:
             json_str = m.group(0)
             # Простая чистка от возможных артефактов

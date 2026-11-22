@@ -18,7 +18,11 @@ services:
       - .env
     volumes:
       - ./hf_cache:/root/.cache
+      - ./portfolio.json:/app/portfolio.json
+      - ./assets.json:/app/assets.json
+      - ./knowledge_base:/app/knowledge_base
     environment:
       - HF_HOME=/root/.cache/huggingface
       - FASTEMBED_CACHE_PATH=/root/.cache/fastembed
+      - QDRANT_HOST=http://qdrant:6333
     restart: unless-stopped

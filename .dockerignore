@@ -1,0 +1,10 @@
+# Исключаем тяжелые папки из сборки
+hf_cache/
+qdrant_storage/
+.venv/
+__pycache__/
+*.pyc
+.git/
+.env
+knowledge_base/news/
+knowledge_base/chat_history.json

@@ -1,19 +1,21 @@
 """Сброс тестовой истории для старта реального использования бота.
 
-Удаляет только runtime-данные, связанные с историей работы агента:
+Удаляет:
 - коллекцию trading_memory (журнал прогнозов и вердиктов),
 - коллекцию portfolio_history (снимки баланса для контекста),
 - коллекцию chat_history_memory (семантическая память диалогов),
-- локальный файл knowledge_base/chat_history.json.
+- коллекцию news_memory (новости из Telegram),
+- локальный файл knowledge_base/chat_history.json,
+- папку knowledge_base/news (MD-файлы новостей).
 
 НЕ трогает:
-- knowledge_memory (статья учителя + исторические события),
-- news_memory (новости из Telegram).
+- knowledge_memory (статья учителя + исторические события).
 
 Запуск:
     python -m scripts.reset_runtime
 """
 import os
+import shutil
 import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -22,17 +24,17 @@ from qdrant_client import QdrantClient
 
 from config import settings
 
-# Коллекции, которые нужно сбросить (история тестовых запусков)
+# Коллекции, которые нужно сбросить (история тестовых запусков + новости)
 RUNTIME_COLLECTIONS = [
     settings.QDRANT_TRADING_COLLECTION,
     settings.QDRANT_PORTFOLIO_COLLECTION,
     settings.QDRANT_CHAT_HISTORY_COLLECTION,
+    settings.QDRANT_NEWS_COLLECTION,
 ]
 
-# Коллекции, которые НЕ трогаем (база знаний и новости)
+# Коллекции, которые НЕ трогаем (только база знаний)
 PRESERVED_COLLECTIONS = [
     settings.QDRANT_KNOWLEDGE_COLLECTION,
-    settings.QDRANT_NEWS_COLLECTION,
 ]
 
 
@@ -48,9 +50,9 @@ def _count_points(client: QdrantClient, collection_name: str) -> int:
 
 
 def main() -> None:
-    """Очищает runtime-коллекции и локальную историю диалогов."""
+    """Очищает runtime-коллекции, локальную историю диалогов и новости."""
     print("=" * 60)
-    print("Сброс тестовой истории (knowledge_memory и news_memory сохраняются)")
+    print("Сброс тестовой истории (knowledge_memory сохраняется)")
     print("=" * 60)
 
     client = QdrantClient(settings.QDRANT_HOST)
@@ -78,7 +80,14 @@ def main() -> None:
     else:
         print(f"  - {settings.CHAT_HISTORY_FILE}: не найден, пропуск")
 
-    # 3. Проверяем, что база знаний не тронута
+    # 3. Удаляем папку с MD-файлами новостей
+    if os.path.isdir(settings.NEWS_DIR):
+        shutil.rmtree(settings.NEWS_DIR)
+        print(f"  - {settings.NEWS_DIR}: папка удалена")
+    else:
+        print(f"  - {settings.NEWS_DIR}: не найдена, пропуск")
+
+    # 4. Проверяем, что база знаний не тронута
     print("\nПроверяю сохранность базы знаний:")
     for name in PRESERVED_COLLECTIONS:
         points = _count_points(client, name)
@@ -88,8 +97,8 @@ def main() -> None:
             print(f"  - {name}: ВНИМАНИЕ, коллекция пуста или отсутствует")
 
     print("\n" + "=" * 60)
-    print("Готово. История тестовых запусков очищена.")
-    print("База знаний (статья учителя, события, новости) не тронута.")
+    print("Готово. История тестовых запусков и новости очищены.")
+    print("База знаний (статья учителя, события) не тронута.")
     print("Бот готов к реальной работе.")
     print("=" * 60)
 
