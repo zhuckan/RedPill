@@ -1,6 +1,7 @@
 aiogram>=3.0.0
 langchain-core
 langchain-google-genai
+langchain-groq
 langgraph
 exa_py
 qdrant-client
