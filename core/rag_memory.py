@@ -180,7 +180,7 @@ def find_knowledge(query: str, limit: int = 3) -> List[Dict[str, Any]]:
     return [hit.payload for hit in result.points]
 
 
-def get_all_events_digest(lesson_max_chars: int = 260) -> str:
+def get_all_events_digest(lesson_max_chars: int = 150) -> str:
     """Возвращает компактный дайджест ВСЕХ исторических событий для промпта.
 
     В отличие от find_knowledge (топ-5 по семантике), эта функция вытаскивает

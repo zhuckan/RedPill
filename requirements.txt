@@ -1,8 +1,8 @@
 aiogram>=3.0.0
 langchain-core
 langchain-google-genai
-langchain-groq
 langgraph
+google-api-core
 exa_py
 qdrant-client
 fastembed

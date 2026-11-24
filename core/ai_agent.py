@@ -4,9 +4,11 @@ import re
 from typing import Any, Dict, List, Optional, Tuple, TypedDict
 
 from exa_py import Exa
+from google.api_core.exceptions import ResourceExhausted, ServiceUnavailable
 from langchain_core.messages import HumanMessage
-from langchain_groq import ChatGroq
+from langchain_core.runnables import Runnable
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_google_genai.chat_models import GoogleAPIError
 from langfuse import Langfuse, observe
 from langfuse.langchain import CallbackHandler
 from langgraph.graph import END, StateGraph
@@ -40,35 +42,52 @@ RISK_MIN_PCT = 1.0
 RISK_MAX_PCT = 3.5
 ENTRY_NEAR_CURRENT_PCT = 2.0
 
-# --- LLM: Groq основная, Gemini fallback ---
-analysis_llm = ChatGroq(
-    model=settings.GROQ_MODEL,
-    api_key=settings.GROQ_API_KEY,
-    temperature=0.3,
-    timeout=120,
-).with_fallbacks([
-    ChatGoogleGenerativeAI(
-        model=settings.GEMINI_FALLBACK_MODEL,
-        api_key=settings.GEMINI_API_KEY,
-        temperature=0.3,
-        timeout=180,
-    )
-])
+# --- LLM: только Gemini (primary + fallback) с retry на 503/429 ---
+#
+# Транзиентные ошибки Google (503 UNAVAILABLE, 429 RATE_LIMIT) приходят
+# в LangChain как `GoogleAPIError` (обёртка над google-api-core).
+# Ретраим именно их — не любые Exception, чтобы не зациклиться на
+# логических ошибках (неверный промпт и т.п.).
+_RETRYABLE_EXCEPTIONS: Tuple[type, ...] = (
+    GoogleAPIError,
+    ResourceExhausted,
+    ServiceUnavailable,
+)
 
-# Vision-модель для графиков (Groq не поддерживает Vision)
-vision_llm = ChatGoogleGenerativeAI(
-    model=settings.GEMINI_PRIMARY_MODEL,
-    api_key=settings.GEMINI_API_KEY,
-    temperature=0.3,
-    timeout=180,
-).with_fallbacks([
-    ChatGoogleGenerativeAI(
-        model=settings.GEMINI_FALLBACK_MODEL,
+
+def _build_gemini_llm(model_name: str, temperature: float) -> Runnable:
+    """Строит Gemini-модель с retry-политикой на транзиентные ошибки.
+
+    Retry применяется к каждой модели отдельно. Это значит: primary
+    пробуется N раз, и только если все N попыток упали — включается
+    fallback (он тоже пробуется N раз).
+    """
+    llm = ChatGoogleGenerativeAI(
+        model=model_name,
         api_key=settings.GEMINI_API_KEY,
-        temperature=0.3,
-        timeout=180,
+        temperature=temperature,
+        timeout=settings.LLM_TIMEOUT_SECONDS,
     )
-])
+    return llm.with_retry(
+        retry_if_exception_type=_RETRYABLE_EXCEPTIONS,
+        wait_exponential_jitter=True,
+        exponential_jitter_params={
+            "initial": settings.LLM_RETRY_INITIAL_WAIT,
+            "max": settings.LLM_RETRY_MAX_WAIT,
+        },
+        stop_after_attempt=settings.LLM_RETRY_ATTEMPTS,
+    )
+
+
+def _build_llm_with_fallback(temperature: float) -> Runnable:
+    """Собирает цепочку primary → fallback; каждая модель со своим retry."""
+    primary = _build_gemini_llm(settings.GEMINI_PRIMARY_MODEL, temperature)
+    fallback = _build_gemini_llm(settings.GEMINI_FALLBACK_MODEL, temperature)
+    return primary.with_fallbacks([fallback])
+
+
+analysis_llm: Runnable = _build_llm_with_fallback(settings.LLM_ANALYSIS_TEMPERATURE)
+vision_llm: Runnable = _build_llm_with_fallback(settings.LLM_VISION_TEMPERATURE)
 
 
 # --- Промпты (без эмодзи, без хардкода) ---
@@ -149,6 +168,7 @@ JUDGE_PROMPT = """Ты — Edward "Teddy" Daniels, главный судья. Т
 def calculate_kv_cache(seq_len: int, batch_size: int = 1) -> float:
     return round((2 * batch_size * seq_len * 32 * 32 * 128 * 2) / (1024 * 1024), 2)
 
+
 def _extract_prices(text: Any) -> List[float]:
     if not text:
         return []
@@ -156,29 +176,40 @@ def _extract_prices(text: Any) -> List[float]:
     matches = re.findall(r"\d+(?:\.\d+)?", s)
     return [float(m) for m in matches] if matches else []
 
+
 def _extract_current_btc_price(market_snapshot: str) -> Optional[float]:
     m = re.search(r"BTC:\s*\$?([\d,]+(?:\.\d+)?)", market_snapshot or "")
     return float(m.group(1).replace(",", "")) if m else None
+
 
 def _extract_scenario_price(scenarios: Dict[str, Any], key: str) -> Optional[float]:
     prices = _extract_prices((scenarios or {}).get(key, {}).get("price"))
     return prices[0] if prices else None
 
+
 def _fmt_entry_range(lo: float, hi: float) -> str:
     return f"${lo:,.0f} – ${hi:,.0f}" if lo >= 1000 else f"${lo:,.2f} – ${hi:,.2f}"
+
 
 def _narrow_entry(lo: float, hi: float, target: float) -> Tuple[float, float]:
     mid = (lo + hi) / 2
     half = mid * (target / 2) / 100
     return mid - half, mid + half
 
+
 def _calc_rr_from_prices(entry: float, stop: float, tp1: float, direction: str) -> Optional[float]:
     risk = (entry - stop) if direction == "long" else (stop - entry)
     reward = (tp1 - entry) if direction == "long" else (entry - tp1)
     return round(reward / risk, 2) if risk > 0 and reward > 0 else None
 
+
 def _calc_recommended_entry(stop: float, tp1: float, direction: str) -> Optional[float]:
-    return round((tp1 + RR_THRESHOLD * stop) / (1 + RR_THRESHOLD), 2) if direction == "long" else round((RR_THRESHOLD * stop + tp1) / (1 + RR_THRESHOLD), 2)
+    return (
+        round((tp1 + RR_THRESHOLD * stop) / (1 + RR_THRESHOLD), 2)
+        if direction == "long"
+        else round((RR_THRESHOLD * stop + tp1) / (1 + RR_THRESHOLD), 2)
+    )
+
 
 def _fix_risk_reward(result: Dict[str, Any], market_snapshot: str = "") -> Dict[str, Any]:
     trading = result.get("trading") or {}
@@ -212,25 +243,44 @@ def _fix_risk_reward(result: Dict[str, Any], market_snapshot: str = "") -> Dict[
     if direction == "long":
         bear_price = _extract_scenario_price(scenarios, "bear_case")
         if bear_price is not None and stop >= bear_price:
-            scenario_warnings.append(f"Стоп ${stop:,.0f} ≥ bear_case.price ${bear_price:,.0f}. Для long стоп должен быть НИЖЕ.")
+            scenario_warnings.append(
+                f"Стоп ${stop:,.0f} ≥ bear_case.price ${bear_price:,.0f}. Для long стоп должен быть НИЖЕ."
+            )
     elif direction == "short":
         bull_price = _extract_scenario_price(scenarios, "bull_case")
         if bull_price is not None and stop <= bull_price:
-            scenario_warnings.append(f"Стоп ${stop:,.0f} ≤ bull_case.price ${bull_price:,.0f}. Для short стоп должен быть ВЫШЕ.")
+            scenario_warnings.append(
+                f"Стоп ${stop:,.0f} ≤ bull_case.price ${bull_price:,.0f}. Для short стоп должен быть ВЫШЕ."
+            )
 
     force_wait = calculated_rr < RR_THRESHOLD
     if not force_wait and current_price:
-        lo, hi = current_price * (1 - ENTRY_NEAR_CURRENT_PCT / 100), current_price * (1 + ENTRY_NEAR_CURRENT_PCT / 100)
+        lo, hi = (
+            current_price * (1 - ENTRY_NEAR_CURRENT_PCT / 100),
+            current_price * (1 + ENTRY_NEAR_CURRENT_PCT / 100),
+        )
         if worst_entry < lo or worst_entry > hi:
             force_wait = True
-            scenario_warnings.append(f"Вход ${worst_entry:,.0f} вне ±2% от текущей цены (${current_price:,.0f}).")
+            scenario_warnings.append(
+                f"Вход ${worst_entry:,.0f} вне ±2% от текущей цены (${current_price:,.0f})."
+            )
 
     if force_wait:
         recommended_entry = _calc_recommended_entry(stop, tp1, direction)
-        trading.update({"direction": "wait", "risk_reward": 0, "entry": None, "stop_loss": f"${stop:,.0f}", "take_profit": [f"${tp1:,.0f}"]})
+        trading.update(
+            {
+                "direction": "wait",
+                "risk_reward": 0,
+                "entry": None,
+                "stop_loss": f"${stop:,.0f}",
+                "take_profit": [f"${tp1:,.0f}"],
+            }
+        )
         if recommended_entry:
             trading["_recommended_entry"] = recommended_entry
-        parts = [f"R:R при худшем входе = {calculated_rr:.2f} (< {RR_THRESHOLD}). План переведён в режим ожидания."]
+        parts = [
+            f"R:R при худшем входе = {calculated_rr:.2f} (< {RR_THRESHOLD}). План переведён в режим ожидания."
+        ]
         if recommended_entry:
             cmp = "≤" if direction == "long" else "≥"
             parts.append(f"Для R:R ≥ {RR_THRESHOLD} нужен вход {cmp} ${recommended_entry:,.0f}.")
@@ -247,7 +297,9 @@ def _fix_risk_reward(result: Dict[str, Any], market_snapshot: str = "") -> Dict[
         elif risk_pct < RISK_MIN_PCT:
             scenario_warnings.append(f"Стоп близко ({risk_pct:.1f}%).")
         if scenario_warnings:
-            trading["reasoning"] = "\n\n".join([" ".join(scenario_warnings), trading.get("reasoning", "")])
+            trading["reasoning"] = "\n\n".join(
+                [" ".join(scenario_warnings), trading.get("reasoning", "")]
+            )
         result["trading"] = trading
     return result
 
@@ -294,6 +346,7 @@ def _extract_text(content: Any) -> str:
         return "".join(b if isinstance(b, str) else b.get("text", "") for b in content)
     return str(content)
 
+
 def _parse_json(raw: str) -> Dict[str, Any]:
     if "```json" in raw:
         raw = raw.split("```json")[1].split("```")[0]
@@ -324,9 +377,17 @@ def web_search_node(state: AgentState) -> Dict[str, Any]:
 
     if "резкое падение" not in news_context and "резкий рост" not in news_context:
         try:
-            results = exa_client.search("Why is Bitcoin moving today?", type="auto", num_results=3, contents={"highlights": True})
+            results = exa_client.search(
+                "Why is Bitcoin moving today?",
+                type="auto",
+                num_results=3,
+                contents={"highlights": True},
+            )
             web_text = "\n\n".join(
-                [f"--- {r.title} ({r.url}) ---\n{r.highlights[0] if r.highlights else r.text[:500]}" for r in results.results]
+                [
+                    f"--- {r.title} ({r.url}) ---\n{r.highlights[0] if r.highlights else r.text[:500]}"
+                    for r in results.results
+                ]
             )
             return {"web_context": f"Результаты веб-поиска:\n{web_text}"}
         except Exception as e:
@@ -356,10 +417,15 @@ def position_agent_node(state: AgentState) -> Dict[str, Any]:
         history=json.dumps(state['past_context'], ensure_ascii=False),
     )
     if state.get("image_b64"):
-        msg = HumanMessage(content=[
-            {"type": "text", "text": prompt},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{state['image_b64']}"}},
-        ])
+        msg = HumanMessage(
+            content=[
+                {"type": "text", "text": prompt},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{state['image_b64']}"},
+                },
+            ]
+        )
         res = _extract_text(vision_llm.invoke([msg]).content)
     else:
         res = _extract_text(analysis_llm.invoke([HumanMessage(content=prompt)]).content)
@@ -465,17 +531,23 @@ def generate_ai_prediction(
     session_id: str = "default_session",
     chat_history: List[Dict[str, str]] | None = None,
 ) -> Dict[str, Any]:
-    config = {"callbacks": [langfuse_handler], "metadata": {"langfuse_session_id": session_id}}
+    config = {
+        "callbacks": [langfuse_handler],
+        "metadata": {"langfuse_session_id": session_id},
+    }
     journal = portfolio.get("journal", []) if isinstance(portfolio, dict) else []
 
-    result = agent_app.invoke({
-        "market_snapshot": market_snapshot,
-        "portfolio": portfolio,
-        "image_b64": image_b64,
-        "user_comment": user_comment,
-        "chat_history": chat_history or [],
-        "journal": journal,
-    }, config=config)
+    result = agent_app.invoke(
+        {
+            "market_snapshot": market_snapshot,
+            "portfolio": portfolio,
+            "image_b64": image_b64,
+            "user_comment": user_comment,
+            "chat_history": chat_history or [],
+            "journal": journal,
+        },
+        config=config,
+    )
 
     try:
         trace_id = langfuse.get_current_trace_id()
@@ -483,10 +555,12 @@ def generate_ai_prediction(
         trace_id = None
 
     if result.get("kv_cache_mb") is not None:
-        langfuse.update_current_span(metadata={
-            "kv_cache_mb": result["kv_cache_mb"],
-            "token_length": result["token_length"],
-        })
+        langfuse.update_current_span(
+            metadata={
+                "kv_cache_mb": result["kv_cache_mb"],
+                "token_length": result["token_length"],
+            }
+        )
 
     result["trace_id"] = trace_id
     return result
