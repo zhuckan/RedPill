@@ -1,7 +1,6 @@
 import os
 from dotenv import load_dotenv
 
-# Загружаем переменные окружения из .env файла
 load_dotenv()
 
 # --- Секреты и ключи API ---
@@ -10,38 +9,40 @@ TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
 EXA_API_KEY: str = os.getenv("EXA_API_KEY", "")
 
-# DEPRECATED: Groq больше не используется в пайплайне. Переменная оставлена
-# только для обратной совместимости со старым кодом. Если grep по проекту
-# не находит GROQ_API_KEY — строку можно безопасно удалить.
+# DEPRECATED: Groq больше не используется. Можно удалить после grep -rn "GROQ" .
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
 
 # Ключи для парсера Telegram (Telethon)
 TELEGRAM_API_ID: int = int(os.getenv("TELEGRAM_API_ID", 0))
 TELEGRAM_API_HASH: str = os.getenv("TELEGRAM_API_HASH", "")
 
-# Ключи для Langfuse (мониторинг)
+# Ключи для Langfuse
 LANGFUSE_PUBLIC_KEY: str = os.getenv("LANGFUSE_PUBLIC_KEY", "")
 LANGFUSE_SECRET_KEY: str = os.getenv("LANGFUSE_SECRET_KEY", "")
 LANGFUSE_HOST: str = os.getenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
 
-# --- Модели Gemini (единственный провайдер LLM) ---
-# Основная модель: огромные бесплатные лимиты, используется и для текста, и для vision
+# --- Модели Gemini ---
 GEMINI_PRIMARY_MODEL: str = os.getenv("GEMINI_PRIMARY_MODEL", "gemini-3.5-flash-lite")
-# Резервная модель: отдельная модель с такими же лимитами — нагрузка на неё часто ниже
 GEMINI_FALLBACK_MODEL: str = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite")
 
-# --- Параметры вызовов LLM (retry / fallback / temperature) ---
-# Сколько раз пробуем каждый LLM до перехода на fallback / выброса ошибки
-LLM_RETRY_ATTEMPTS: int = int(os.getenv("LLM_RETRY_ATTEMPTS", "3"))
-# Стартовая пауза между retry-попытками (сек), далее растёт экспоненциально
-LLM_RETRY_INITIAL_WAIT: float = float(os.getenv("LLM_RETRY_INITIAL_WAIT", "2"))
-# Максимальная пауза между retry-попытками (сек)
-LLM_RETRY_MAX_WAIT: float = float(os.getenv("LLM_RETRY_MAX_WAIT", "10"))
-# Таймаут одного HTTP-запроса к LLM (сек). Vision-запросы могут идти долго.
+# --- Политика retry для primary и fallback ---
+# Для primary: сколько раз пробуем, прежде чем переключиться на fallback.
+# Рекомендуется 1–2: если 3.5 перегружена, нет смысла ждать.
+LLM_PRIMARY_RETRY_ATTEMPTS: int = int(os.getenv("LLM_PRIMARY_RETRY_ATTEMPTS", "1"))
+# Для fallback: сколько раз пробуем 3.1, прежде чем окончательно упасть.
+LLM_FALLBACK_RETRY_ATTEMPTS: int = int(os.getenv("LLM_FALLBACK_RETRY_ATTEMPTS", "3"))
+
+# Базовая пауза между retry (сек) и максимальная пауза
+LLM_RETRY_INITIAL_WAIT: float = float(os.getenv("LLM_RETRY_INITIAL_WAIT", "1"))
+LLM_RETRY_MAX_WAIT: float = float(os.getenv("LLM_RETRY_MAX_WAIT", "8"))
+
+# Таймаут одного запроса к LLM (сек)
 LLM_TIMEOUT_SECONDS: int = int(os.getenv("LLM_TIMEOUT_SECONDS", "180"))
-# Температура для текстового анализа (баланс стабильности и гибкости)
+# Максимум токенов в ответе (важно для Судьи — длинный JSON)
+LLM_MAX_OUTPUT_TOKENS: int = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "8192"))
+
+# Температура
 LLM_ANALYSIS_TEMPERATURE: float = float(os.getenv("LLM_ANALYSIS_TEMPERATURE", "0.3"))
-# Температура для распознавания графиков (чуть ниже — меньше фантазий)
 LLM_VISION_TEMPERATURE: float = float(os.getenv("LLM_VISION_TEMPERATURE", "0.3"))
 
 # --- Эндпоинты API ---
@@ -53,7 +54,7 @@ BINANCE_OI_URL = "https://fapi.binance.com/futures/data/openInterestHist"
 FOREX_FACTORY_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 FEAR_GREED_URL = "https://api.alternative.me/fng/"
 
-# --- Пути к локальным файлам ---
+# --- Пути ---
 ASSETS_FILE = "assets.json"
 PORTFOLIO_FILE = "portfolio.json"
 NEWS_DIR = "knowledge_base/news"
@@ -61,7 +62,7 @@ MENTOR_ARTICLE_FILE = "knowledge_base/mentor/article_2026-10-28.md"
 CHART_LEGEND_FILE = "knowledge_base/chart_legend.md"
 QR_CODE_FILE = "telegram_login_qr.png"
 
-# --- Настройки Telegram-парсера ---
+# --- Telegram-парсер ---
 TELEGRAM_SESSION_NAME = "redpill_news_session"
 TELEGRAM_CHANNEL = "cryptoattack24"
 TELEGRAM_DEVICE_MODEL = "MacBook Pro"
@@ -69,7 +70,7 @@ TELEGRAM_SYSTEM_VERSION = "macOS 15"
 TELEGRAM_APP_VERSION = "4.15.2"
 TELEGRAM_FETCH_LIMIT = 1000
 
-# --- Векторная база данных (Qdrant) ---
+# --- Qdrant ---
 QDRANT_HOST = os.getenv("QDRANT_HOST", "http://localhost:6333")
 QDRANT_TRADING_COLLECTION = "trading_memory"
 QDRANT_NEWS_COLLECTION = "news_memory"
@@ -78,7 +79,7 @@ QDRANT_PORTFOLIO_COLLECTION = "portfolio_history"
 QDRANT_CHAT_HISTORY_COLLECTION = "chat_history_memory"
 QDRANT_VECTOR_SIZE = 1024
 
-# --- Ограничения для парсера новостей ---
+# --- Новости ---
 NEWS_TTL_DAYS = 90
 NEWS_MAX_POINTS = 10000
 

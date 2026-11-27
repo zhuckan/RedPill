@@ -1,17 +1,24 @@
 import json
 import logging
+import operator
 import re
-from typing import Any, Dict, List, Optional, Tuple, TypedDict
+from typing import Annotated, Any, Dict, List, Optional, Tuple, TypedDict
 
 from exa_py import Exa
 from google.api_core.exceptions import ResourceExhausted, ServiceUnavailable
-from langchain_core.messages import HumanMessage
-from langchain_core.runnables import Runnable
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_google_genai.chat_models import GoogleAPIError
 from langfuse import Langfuse, observe
 from langfuse.langchain import CallbackHandler
 from langgraph.graph import END, StateGraph
+from tenacity import (
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
 
 from config import settings
 from core.news_parser import get_relevant_news_for_ai
@@ -42,55 +49,182 @@ RISK_MIN_PCT = 1.0
 RISK_MAX_PCT = 3.5
 ENTRY_NEAR_CURRENT_PCT = 2.0
 
-# --- LLM: только Gemini (primary + fallback) с retry на 503/429 ---
-#
-# Транзиентные ошибки Google (503 UNAVAILABLE, 429 RATE_LIMIT) приходят
-# в LangChain как `GoogleAPIError` (обёртка над google-api-core).
-# Ретраим именно их — не любые Exception, чтобы не зациклиться на
-# логических ошибках (неверный промпт и т.п.).
-_RETRYABLE_EXCEPTIONS: Tuple[type, ...] = (
+# --- Транзиентные исключения ---
+_TRANSIENT_EXCEPTIONS: Tuple[type, ...] = (
     GoogleAPIError,
     ResourceExhausted,
     ServiceUnavailable,
 )
 
+try:
+    from google.genai.errors import APIError as _GenAIAPIError  # type: ignore
 
-def _build_gemini_llm(model_name: str, temperature: float) -> Runnable:
-    """Строит Gemini-модель с retry-политикой на транзиентные ошибки.
+    _TRANSIENT_EXCEPTIONS = _TRANSIENT_EXCEPTIONS + (_GenAIAPIError,)
+except ImportError:
+    pass
 
-    Retry применяется к каждой модели отдельно. Это значит: primary
-    пробуется N раз, и только если все N попыток упали — включается
-    fallback (он тоже пробуется N раз).
+_TRANSIENT_EXCEPTION_NAMES = {
+    "APIError",
+    "ServerError",
+    "ClientError",
+    "ServiceUnavailable",
+    "ResourceExhausted",
+    "GoogleAPIError",
+    "DeadlineExceeded",
+    "TimeoutError",
+    "ConnectionError",
+    "ReadTimeout",
+}
+
+
+def _is_transient_error(exc: BaseException) -> bool:
+    """Транзиентная ли ошибка (503/429/сеть/таймаут).
+
+    Проверяет и по типу, и по имени класса. Второй способ нужен, потому что
+    google-genai использует внутренний ServerError, не наследующийся от
+    публичных классов LangChain.
     """
-    llm = ChatGoogleGenerativeAI(
+    if isinstance(exc, _TRANSIENT_EXCEPTIONS):
+        return True
+    return exc.__class__.__name__ in _TRANSIENT_EXCEPTION_NAMES
+
+
+@retry(
+    retry=retry_if_exception(_is_transient_error),
+    wait=wait_exponential_jitter(
+        initial=settings.LLM_RETRY_INITIAL_WAIT,
+        max=settings.LLM_RETRY_MAX_WAIT,
+    ),
+    stop=stop_after_attempt(settings.LLM_PRIMARY_RETRY_ATTEMPTS),
+    reraise=True,
+)
+def _invoke_primary_with_retry(
+    llm: Runnable,
+    messages: List[Any],
+    config: Optional[RunnableConfig] = None,
+) -> Any:
+    return llm.invoke(messages, config=config)
+
+
+@retry(
+    retry=retry_if_exception(_is_transient_error),
+    wait=wait_exponential_jitter(
+        initial=settings.LLM_RETRY_INITIAL_WAIT,
+        max=settings.LLM_RETRY_MAX_WAIT,
+    ),
+    stop=stop_after_attempt(settings.LLM_FALLBACK_RETRY_ATTEMPTS),
+    reraise=True,
+)
+def _invoke_fallback_with_retry(
+    llm: Runnable,
+    messages: List[Any],
+    config: Optional[RunnableConfig] = None,
+) -> Any:
+    return llm.invoke(messages, config=config)
+
+
+def _build_gemini(model_name: str, temperature: float) -> ChatGoogleGenerativeAI:
+    return ChatGoogleGenerativeAI(
         model=model_name,
         api_key=settings.GEMINI_API_KEY,
         temperature=temperature,
         timeout=settings.LLM_TIMEOUT_SECONDS,
-    )
-    return llm.with_retry(
-        retry_if_exception_type=_RETRYABLE_EXCEPTIONS,
-        wait_exponential_jitter=True,
-        exponential_jitter_params={
-            "initial": settings.LLM_RETRY_INITIAL_WAIT,
-            "max": settings.LLM_RETRY_MAX_WAIT,
-        },
-        stop_after_attempt=settings.LLM_RETRY_ATTEMPTS,
+        max_output_tokens=settings.LLM_MAX_OUTPUT_TOKENS,
     )
 
 
-def _build_llm_with_fallback(temperature: float) -> Runnable:
-    """Собирает цепочку primary → fallback; каждая модель со своим retry."""
-    primary = _build_gemini_llm(settings.GEMINI_PRIMARY_MODEL, temperature)
-    fallback = _build_gemini_llm(settings.GEMINI_FALLBACK_MODEL, temperature)
-    return primary.with_fallbacks([fallback])
+def _invoke_with_fallback(
+    messages: List[Any],
+    temperature: float,
+    trace_label: str = "llm",
+    config: Optional[RunnableConfig] = None,
+) -> Tuple[str, str]:
+    """Primary Gemini с retry → fallback Gemini с retry.
+
+    Возвращает (текст, имя_модели_которая_ответила).
+    Нетранзиентные ошибки primary (например, неверный промпт) пробрасываются
+    сразу — fallback в этом случае не поможет.
+    """
+    primary = _build_gemini(settings.GEMINI_PRIMARY_MODEL, temperature)
+    fallback = _build_gemini(settings.GEMINI_FALLBACK_MODEL, temperature)
+
+    try:
+        response = _invoke_primary_with_retry(primary, messages, config)
+        logger.info(
+            "%s: ответила primary-модель %s", trace_label, settings.GEMINI_PRIMARY_MODEL
+        )
+        return _extract_text(response.content), settings.GEMINI_PRIMARY_MODEL
+    except Exception as primary_exc:
+        if not _is_transient_error(primary_exc):
+            logger.error(
+                "%s: primary упала с НЕтранзиентной ошибкой (%s) — fallback бессмысленен",
+                trace_label,
+                primary_exc.__class__.__name__,
+            )
+            raise
+        logger.warning(
+            "%s: primary %s недоступна (%s) — сразу переключаюсь на fallback %s",
+            trace_label,
+            settings.GEMINI_PRIMARY_MODEL,
+            primary_exc.__class__.__name__,
+            settings.GEMINI_FALLBACK_MODEL,
+        )
+
+    try:
+        response = _invoke_fallback_with_retry(fallback, messages, config)
+        logger.info(
+            "%s: ответила fallback-модель %s", trace_label, settings.GEMINI_FALLBACK_MODEL
+        )
+        return _extract_text(response.content), settings.GEMINI_FALLBACK_MODEL
+    except Exception as fallback_exc:
+        logger.error(
+            "%s: fallback %s тоже упала после всех retry: %s",
+            trace_label,
+            settings.GEMINI_FALLBACK_MODEL,
+            fallback_exc,
+        )
+        raise
 
 
-analysis_llm: Runnable = _build_llm_with_fallback(settings.LLM_ANALYSIS_TEMPERATURE)
-vision_llm: Runnable = _build_llm_with_fallback(settings.LLM_VISION_TEMPERATURE)
+class _GeminiWithFallbackRunnable(Runnable):
+    """Runnable-обёртка для прямых вызовов из bot.py/скриптов.
+
+    Сохраняет совместимость с `analysis_llm.invoke(...).content`.
+    """
+
+    def __init__(self, temperature: float, label: str) -> None:
+        self._temperature = temperature
+        self._label = label
+
+    def invoke(
+        self,
+        input: Any,
+        config: Optional[RunnableConfig] = None,
+        **kwargs: Any,
+    ) -> AIMessage:
+        messages = input if isinstance(input, list) else [input]
+        text, model_used = _invoke_with_fallback(
+            messages,
+            self._temperature,
+            self._label,
+            config=config,
+        )
+        return AIMessage(
+            content=text,
+            response_metadata={"model_name": model_used},
+        )
 
 
-# --- Промпты (без эмодзи, без хардкода) ---
+# Публичные объекты (для bot.py и scripts/evaluate_rag.py)
+analysis_llm: Runnable = _GeminiWithFallbackRunnable(
+    settings.LLM_ANALYSIS_TEMPERATURE, "analysis_llm"
+)
+vision_llm: Runnable = _GeminiWithFallbackRunnable(
+    settings.LLM_VISION_TEMPERATURE, "vision_llm"
+)
+
+
+# --- Промпты (без изменений) ---
 CONTEXT_PROMPT = """Ты — аналитик контекста. Объедини три источника:
 1. НОВОСТИ: {news}
 2. МАКРО: {macro}
@@ -164,7 +298,7 @@ JUDGE_PROMPT = """Ты — Edward "Teddy" Daniels, главный судья. Т
 }}"""
 
 
-# --- R:R Guard ---
+# --- R:R Guard (без изменений) ---
 def calculate_kv_cache(seq_len: int, batch_size: int = 1) -> float:
     return round((2 * batch_size * seq_len * 32 * 32 * 128 * 2) / (1024 * 1024), 2)
 
@@ -304,7 +438,7 @@ def _fix_risk_reward(result: Dict[str, Any], market_snapshot: str = "") -> Dict[
     return result
 
 
-# --- State ---
+# --- State (с редьюсером для llm_used) ---
 class AgentState(TypedDict):
     market_snapshot: str
     portfolio: Dict[str, Any]
@@ -339,6 +473,10 @@ class AgentState(TypedDict):
     error: str
     kv_cache_mb: float
     token_length: int
+    # Ключ llm_used может обновляться несколькими параллельными узлами.
+    # Annotated[list[str], operator.add] говорит LangGraph склеивать списки,
+    # а не падать с InvalidUpdateError.
+    llm_used: Annotated[list[str], operator.add]
 
 
 def _extract_text(content: Any) -> str:
@@ -347,15 +485,70 @@ def _extract_text(content: Any) -> str:
     return str(content)
 
 
+def _attempt_close_json(text: str) -> str:
+    opens: List[str] = []
+    in_string = False
+    escape = False
+    for ch in text:
+        if escape:
+            escape = False
+            continue
+        if ch == "\\":
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch in "{[":
+            opens.append(ch)
+        elif ch in "}]" and opens:
+            opens.pop()
+    closing = ""
+    if in_string:
+        closing += '"'
+    closing += "".join("}" if o == "{" else "]" for o in reversed(opens))
+    return text + closing
+
+
+def _attempt_repair_json(text: str) -> str:
+    text = re.sub(r",\s*([}\]])", r"\1", text)
+    return _attempt_close_json(text)
+
+
 def _parse_json(raw: str) -> Dict[str, Any]:
-    if "```json" in raw:
-        raw = raw.split("```json")[1].split("```")[0]
-    elif "```" in raw:
-        raw = raw.split("```")[1].split("```")[0]
-    match = re.search(r"\{.*\}", raw, re.DOTALL)
-    if not match:
-        raise ValueError("JSON не найден")
-    return json.loads(match.group(0))
+    if not raw or not raw.strip():
+        raise ValueError("Пустой ответ LLM")
+
+    cleaned = raw
+    if "```json" in cleaned:
+        cleaned = cleaned.split("```json", 1)[1]
+    if "```" in cleaned:
+        cleaned = cleaned.split("```", 1)[0]
+    cleaned = cleaned.strip()
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1:
+        raise ValueError("В ответе LLM нет JSON-объекта")
+    if end == -1:
+        cleaned = _attempt_close_json(cleaned[start:])
+    else:
+        cleaned = cleaned[start : end + 1]
+
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError as first_err:
+        logger.warning("Первичный парсинг JSON провалился: %s. Пробую восстановить...", first_err)
+        last_err: Exception = first_err
+        for candidate in (_attempt_repair_json(cleaned), _attempt_close_json(cleaned)):
+            try:
+                return json.loads(candidate)
+            except json.JSONDecodeError as err:
+                last_err = err
+        logger.error("JSON не восстановлен: %s", last_err)
+        raise ValueError(f"Невалидный JSON от LLM: {last_err}") from last_err
 
 
 # --- Узлы ---
@@ -405,8 +598,12 @@ def context_agent_node(state: AgentState) -> Dict[str, Any]:
         knowledge=state['knowledge_context'],
         web=state.get('web_context', 'Не использовался'),
     )
-    res = _extract_text(analysis_llm.invoke([HumanMessage(content=prompt)]).content)
-    return {"context_report": res}
+    text, model_used = _invoke_with_fallback(
+        [HumanMessage(content=prompt)],
+        temperature=settings.LLM_ANALYSIS_TEMPERATURE,
+        trace_label="context_agent",
+    )
+    return {"context_report": text, "llm_used": [model_used]}
 
 
 def position_agent_node(state: AgentState) -> Dict[str, Any]:
@@ -426,10 +623,18 @@ def position_agent_node(state: AgentState) -> Dict[str, Any]:
                 },
             ]
         )
-        res = _extract_text(vision_llm.invoke([msg]).content)
+        text, model_used = _invoke_with_fallback(
+            [msg],
+            temperature=settings.LLM_VISION_TEMPERATURE,
+            trace_label="position_agent_vision",
+        )
     else:
-        res = _extract_text(analysis_llm.invoke([HumanMessage(content=prompt)]).content)
-    return {"position_report": res}
+        text, model_used = _invoke_with_fallback(
+            [HumanMessage(content=prompt)],
+            temperature=settings.LLM_ANALYSIS_TEMPERATURE,
+            trace_label="position_agent_text",
+        )
+    return {"position_report": text, "llm_used": [model_used]}
 
 
 def bull_agent_node(state: AgentState) -> Dict[str, Any]:
@@ -438,8 +643,12 @@ def bull_agent_node(state: AgentState) -> Dict[str, Any]:
         context_report=state['context_report'],
         position_report=state['position_report'],
     )
-    res = _extract_text(analysis_llm.invoke([HumanMessage(content=prompt)]).content)
-    return {"bull_report": res}
+    text, model_used = _invoke_with_fallback(
+        [HumanMessage(content=prompt)],
+        temperature=settings.LLM_ANALYSIS_TEMPERATURE,
+        trace_label="bull_agent",
+    )
+    return {"bull_report": text, "llm_used": [model_used]}
 
 
 def bear_agent_node(state: AgentState) -> Dict[str, Any]:
@@ -448,8 +657,12 @@ def bear_agent_node(state: AgentState) -> Dict[str, Any]:
         context_report=state['context_report'],
         position_report=state['position_report'],
     )
-    res = _extract_text(analysis_llm.invoke([HumanMessage(content=prompt)]).content)
-    return {"bear_report": res}
+    text, model_used = _invoke_with_fallback(
+        [HumanMessage(content=prompt)],
+        temperature=settings.LLM_ANALYSIS_TEMPERATURE,
+        trace_label="bear_agent",
+    )
+    return {"bear_report": text, "llm_used": [model_used]}
 
 
 def judge_node(state: AgentState) -> Dict[str, Any]:
@@ -460,9 +673,13 @@ def judge_node(state: AgentState) -> Dict[str, Any]:
         position=state['position_report'],
     )
     try:
-        res = _extract_text(analysis_llm.invoke([HumanMessage(content=prompt)]).content)
-        draft = _parse_json(res)
-        return {"draft": draft, "error": ""}
+        raw_text, model_used = _invoke_with_fallback(
+            [HumanMessage(content=prompt)],
+            temperature=settings.LLM_ANALYSIS_TEMPERATURE,
+            trace_label="judge",
+        )
+        draft = _parse_json(raw_text)
+        return {"draft": draft, "error": "", "llm_used": [model_used]}
     except Exception as e:
         logger.error(f"Ошибка Судьи: {e}")
         return {"draft": {}, "error": str(e)}
@@ -559,6 +776,7 @@ def generate_ai_prediction(
             metadata={
                 "kv_cache_mb": result["kv_cache_mb"],
                 "token_length": result["token_length"],
+                "llm_used": result.get("llm_used", []),
             }
         )
 
