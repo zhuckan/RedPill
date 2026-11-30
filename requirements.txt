@@ -1,8 +1,10 @@
 aiogram>=3.0.0
 langchain-core
 langchain-google-genai
+langchain-text-splitters
 langgraph
 google-api-core
+google-genai
 tenacity>=8.2.0
 exa_py
 qdrant-client
